@@ -122,6 +122,21 @@ def fmt_full_et(dt) -> str:
     label = "EDT" if dt.dst() != timedelta(0) else "EST"
     return dt.strftime(f"%Y-%m-%d %H:%M:%S {label}")
 
+def _fmt_clock(raw) -> str:
+    """NFL play clock is seconds-as-float (e.g. 258.0 -> '4:18').
+    Accepts already-formatted strings and {'displayValue': ...} dicts too."""
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        return raw.get("displayValue", "")
+    if isinstance(raw, str):
+        return raw
+    try:
+        total = int(float(raw))
+        return f"{total // 60}:{total % 60:02d}"
+    except (ValueError, TypeError):
+        return str(raw)
+
 # =========================
 # CACHED API CALLS  (original ESPN logic — unchanged)
 # =========================
@@ -220,7 +235,19 @@ def fetch_play_by_play(game_id: str, cache_bucket: int = 0) -> tuple:
     away_id        = team_ids.get("away")
     home_id        = team_ids.get("home")
     status_detail  = comp.get("status", {}).get("type", {}).get("detail", "")
-    plays_raw      = data.get("plays", [])
+
+    # NFL: plays live under drives, not a top-level "plays" array.
+    # Completed drives in drives.previous[], the in-progress one in drives.current.
+    drives    = data.get("drives", {}) or {}
+    plays_raw = []
+    for drive in drives.get("previous", []) or []:
+        plays_raw.extend(drive.get("plays", []) or [])
+    current = drives.get("current")
+    if current:
+        plays_raw.extend(current.get("plays", []) or [])
+    # Fallback: some payloads still expose a flat plays[] — use it if drives were empty.
+    if not plays_raw:
+        plays_raw = data.get("plays", []) or []
 
     return away_abbr, home_abbr, away_id, home_id, status_detail, plays_raw
 
@@ -249,14 +276,18 @@ def get_events(game_id: str) -> tuple:
     events = []
 
     for play in plays_raw:
-        period_obj    = play.get("period", {})
-        period        = period_obj.get("number", 0)
-        clock_display = play.get("clock", {}).get("displayValue", "")
-        desc          = play.get("text", "No description")
-        score_home    = play.get("homeScore", 0) or 0
-        score_away    = play.get("awayScore", 0) or 0
+        period         = play.get("period", 0)
+        if isinstance(period, dict):           # safety: handle both shapes
+            period = period.get("number", 0)
+        period = period or 0
+
+        clock_display  = _fmt_clock(play.get("clock"))
+        desc           = play.get("text", "No description")
+        score_home     = play.get("homeScore", 0) or 0
+        score_away     = play.get("awayScore", 0) or 0
         wall_clock_raw = play.get("wallclock", "")
-        ptype         = play.get("type", {}).get("text", "")
+        ptype          = play.get("type", {}).get("text", "")
+        scoring_flag   = play.get("scoringPlay")
 
         try:
             score_away = int(score_away)
@@ -264,7 +295,11 @@ def get_events(game_id: str) -> tuple:
         except (ValueError, TypeError):
             score_away = score_home = 0
 
-        is_scoring = (score_away + score_home) > (prev_away + prev_home)
+        # Prefer ESPN's explicit flag; fall back to score-delta if absent.
+        if scoring_flag is not None:
+            is_scoring = bool(scoring_flag)
+        else:
+            is_scoring = (score_away + score_home) > (prev_away + prev_home)
         prev_away, prev_home = score_away, score_home
 
         action_dt  = convert_to_et(wall_clock_raw) if wall_clock_raw else None
